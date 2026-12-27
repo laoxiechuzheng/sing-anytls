@@ -26,6 +26,7 @@ type frameRecorder struct {
 	served   sync.WaitGroup
 	listener net.Listener
 	streams  [][]recordedFrame
+	synCount int
 }
 
 func (r *frameRecorder) stop() {
@@ -60,6 +61,9 @@ func (r *frameRecorder) serve(conn net.Conn) {
 		}
 		r.access.Lock()
 		r.streams[index] = append(r.streams[index], recordedFrame{command: header[0], streamID: binary.BigEndian.Uint32(header[1:5])})
+		if header[0] == 1 {
+			r.synCount++
+		}
 		r.access.Unlock()
 		length := int(binary.BigEndian.Uint16(header[5:7]))
 		if length > 0 {
@@ -105,9 +109,15 @@ func TestNoFrameBeforeSYN(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 16 {
+			// Close can win every first-write race on some schedulers. Keep
+			// all 16 races and also race a write on an established stream.
+			for round := range 17 {
 				conn, err := client.DialContext(context.Background(), destination)
 				require.NoError(t, err)
+				if round == 16 {
+					_, err = conn.Write([]byte("open"))
+					require.NoError(t, err)
+				}
 				start := make(chan struct{})
 				var inner sync.WaitGroup
 				inner.Add(2)
@@ -127,6 +137,13 @@ func TestNoFrameBeforeSYN(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// A successful Write does not imply the recorder has accepted that
+	// session yet. Wait for the established SYNs before closing the listener.
+	require.Eventually(t, func() bool {
+		recorder.access.Lock()
+		defer recorder.access.Unlock()
+		return recorder.synCount >= 64
+	}, 3*time.Second, time.Millisecond)
 	require.NoError(t, client.Close())
 	recorder.stop()
 
@@ -148,7 +165,7 @@ func TestNoFrameBeforeSYN(t *testing.T) {
 			require.True(t, opened[frame.streamID], "command %d reached the wire before SYN for stream %d", frame.command, frame.streamID)
 		}
 	}
-	require.NotZero(t, synCount, "no stream was opened")
+	require.GreaterOrEqual(t, synCount, 64, "missing established streams")
 }
 
 // A peer that stops reading parks the session writer inside conn.Write; Close has to

@@ -85,10 +85,10 @@ func newClientSession(client *Client, conn net.Conn) *session {
 	}
 }
 
-func newServerSession(ctx context.Context, service *Service, conn net.Conn, source M.Socksaddr) *session {
+func newServerSession(ctx context.Context, service *Service, conn net.Conn, reader io.Reader, source M.Socksaddr) *session {
 	return &session{
 		conn:           conn,
-		reader:         std_bufio.NewReaderSize(conn, sessionReadBufferSize),
+		reader:         std_bufio.NewReaderSize(reader, sessionReadBufferSize),
 		padding:        &service.padding,
 		logger:         service.logger,
 		writeAccess:    make(chan struct{}, 1),
