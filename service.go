@@ -75,7 +75,7 @@ func (s *Service) UpdatePaddingScheme(rawScheme []byte) error {
 // sing-anytls 0.0.13 Service.NewConnection reads the prologue with a single ReadOnceFrom
 // and hands whatever arrived to the fallback handler, so a peer that speaks a
 // server-first protocol is never kept waiting for 32 bytes it will not send.
-func (s *Service) handleConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc, authenticate func(password []byte) (context.Context, bool), attach func(*session) bool) error {
+func (s *Service) handleConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc, authenticate func(password []byte) (context.Context, error), attach func(*session) bool) error {
 	buffer := buf.NewPacket()
 	requestLen, err := buffer.ReadOnceFrom(conn)
 	if err != nil {
@@ -83,17 +83,20 @@ func (s *Service) handleConnection(ctx context.Context, conn net.Conn, source M.
 		conn.Close()
 		return E.Cause(err, "anytls: read request")
 	}
-	password, err := buffer.ReadBytes(passwordLen)
-	var serveContext context.Context
-	var authenticated bool
-	if err == nil {
-		serveContext, authenticated = authenticate(password)
-	}
-	if !authenticated {
+	// A short prologue yields a nil password. It must go through the same
+	// ownership handoff as a complete but unrecognized password.
+	password, _ := buffer.ReadBytes(passwordLen)
+	serveContext, err := authenticate(password)
+	if err == ErrAuthentication {
 		buffer.Resize(0, requestLen)
 		cachedConn := bufio.NewCachedConn(conn, buffer)
 		buffer.Release()
 		return s.fallback(ctx, cachedConn, source, ErrAuthentication, onClose)
+	}
+	if err != nil {
+		buffer.Release()
+		conn.Close()
+		return err
 	}
 	// Only the reader owns the prologue cache. A concurrent session close must
 	// interrupt the underlying connection without releasing a buffer being read.
@@ -104,11 +107,11 @@ func (s *Service) handleConnection(ctx context.Context, conn net.Conn, source M.
 }
 
 func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
-	return s.handleConnection(ctx, conn, source, onClose, func(password []byte) (context.Context, bool) {
-		if [passwordLen]byte(password) != s.password {
-			return nil, false
+	return s.handleConnection(ctx, conn, source, onClose, func(password []byte) (context.Context, error) {
+		if len(password) != passwordLen || [passwordLen]byte(password) != s.password {
+			return nil, ErrAuthentication
 		}
-		return ctx, true
+		return ctx, nil
 	}, nil)
 }
 
@@ -232,23 +235,59 @@ func (s *MultiService[U]) UpdateUsers(users []U, passwords []string) error {
 }
 
 func (s *MultiService[U]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		return err
+	}
+	// sessionAccess protects both variables, including the transition from
+	// the unauthenticated first read to a registered parent or fallback.
 	var handle *sessionHandle[U]
-	var stop func() bool
-	defer func() {
-		if stop != nil {
-			stop()
-		}
-		if handle != nil {
-			s.unregister(handle)
-		}
-	}()
-	return s.handleConnection(ctx, conn, source, onClose, func(password []byte) (context.Context, bool) {
-		hash := [passwordLen]byte(password)
-		s.sessionAccess.Lock()
-		user, loaded := s.users.Load()[hash]
-		if !loaded {
+	var done bool
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			var closer io.Closer
+			s.sessionAccess.Lock()
+			if !done {
+				done = true
+				if handle == nil {
+					closer = conn
+				} else if !handle.revoked {
+					closer = s.revokeLocked(handle)
+				}
+			}
 			s.sessionAccess.Unlock()
-			return nil, false
+			if closer != nil {
+				closer.Close()
+			}
+		})
+		defer stop()
+	}
+	defer func() {
+		s.sessionAccess.Lock()
+		done = true
+		if handle != nil && !handle.revoked {
+			s.removeLocked(handle)
+		}
+		s.sessionAccess.Unlock()
+	}()
+	return s.handleConnection(ctx, conn, source, onClose, func(password []byte) (context.Context, error) {
+		s.sessionAccess.Lock()
+		if err := ctx.Err(); err != nil {
+			done = true
+			s.sessionAccess.Unlock()
+			return nil, err
+		}
+		var hash [passwordLen]byte
+		var user U
+		var loaded bool
+		if len(password) == passwordLen {
+			hash = [passwordLen]byte(password)
+			user, loaded = s.users.Load()[hash]
+		}
+		if !loaded {
+			done = true // fallback takes ownership, including the cached prologue
+			s.sessionAccess.Unlock()
+			return nil, ErrAuthentication
 		}
 		handle = &sessionHandle[U]{user: user, password: hash, epoch: s.epoch, conn: conn}
 		s.active[handle] = struct{}{}
@@ -261,27 +300,16 @@ func (s *MultiService[U]) NewConnection(ctx context.Context, conn net.Conn, sour
 		}
 		s.byUser[user][handle] = struct{}{}
 		s.sessionAccess.Unlock()
-		if ctx.Done() != nil {
-			stop = context.AfterFunc(ctx, func() { s.revokeAndCloseHandle(handle) })
-		}
-		return auth.ContextWithUser(ctx, user), true
+		return auth.ContextWithUser(ctx, user), nil
 	}, func(serving *session) bool {
 		s.sessionAccess.Lock()
 		defer s.sessionAccess.Unlock()
-		if handle.revoked {
+		if ctx.Err() != nil || handle.revoked {
 			return false
 		}
 		handle.sess = serving
 		return true
 	})
-}
-
-func (s *MultiService[U]) unregister(h *sessionHandle[U]) {
-	s.sessionAccess.Lock()
-	if !h.revoked {
-		s.removeLocked(h)
-	}
-	s.sessionAccess.Unlock()
 }
 
 func (s *MultiService[U]) removeLocked(h *sessionHandle[U]) {
@@ -307,21 +335,41 @@ func (s *MultiService[U]) revokeLocked(h *sessionHandle[U]) io.Closer {
 	return h.conn
 }
 
-func (s *MultiService[U]) revokeAndCloseHandle(h *sessionHandle[U]) {
-	s.sessionAccess.Lock()
-	if _, ok := s.active[h]; !ok {
-		s.sessionAccess.Unlock()
-		return
-	}
-	closer := s.revokeLocked(h)
-	s.sessionAccess.Unlock()
-	closer.Close()
-}
-
 func closeRevoked(closing []io.Closer) {
 	for _, closer := range closing {
 		go closer.Close()
 	}
+}
+
+// RevokeUsers atomically removes the specified users from the authentication table
+// and asynchronously disconnects all their active, idle, and padding-read parent sessions.
+func (s *MultiService[U]) RevokeUsers(users ...U) int {
+	if len(users) == 0 {
+		return 0
+	}
+	s.sessionAccess.Lock()
+	revokeSet := make(map[U]struct{}, len(users))
+	for _, user := range users {
+		revokeSet[user] = struct{}{}
+	}
+	current := s.users.Load()
+	nextMap := make(map[[passwordLen]byte]U, len(current))
+	for hash, user := range current {
+		if _, revoked := revokeSet[user]; !revoked {
+			nextMap[hash] = user
+		}
+	}
+	s.epoch++
+	s.users.Store(nextMap)
+	var closing []io.Closer
+	for user := range revokeSet {
+		for h := range s.byUser[user] {
+			closing = append(closing, s.revokeLocked(h))
+		}
+	}
+	s.sessionAccess.Unlock()
+	closeRevoked(closing)
+	return len(closing)
 }
 
 // CloseUserSessions disconnects the specified users without removing their

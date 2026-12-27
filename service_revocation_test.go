@@ -1,6 +1,7 @@
 package anytls
 
 import (
+	std_bufio "bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -346,6 +347,244 @@ func TestMultiServiceCancelIdle(t *testing.T) {
 	}
 }
 
+type readHookConn struct {
+	net.Conn
+	read func([]byte) (int, error)
+}
+
+func (c *readHookConn) Read(p []byte) (int, error) { return c.read(p) }
+
+type testHandler func(net.Conn)
+
+func (h testHandler) NewConnectionEx(_ context.Context, conn net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
+	h(conn)
+}
+
+// Return only once the service has entered its first Read. The peer has not
+// written any bytes yet, so admission must use the table at the later read.
+func silentParent(t *testing.T, s *MultiService[string], ctx context.Context) (net.Conn, <-chan error) {
+	t.Helper()
+	server, peer := net.Pipe()
+	t.Cleanup(func() { peer.Close() })
+	entered := make(chan struct{})
+	signal := sync.OnceFunc(func() { close(entered) })
+	conn := &readHookConn{server, func(p []byte) (int, error) {
+		signal()
+		return server.Read(p)
+	}}
+	result := make(chan error, 1)
+	go func() { result <- s.NewConnection(ctx, conn, M.Socksaddr{}, nil) }()
+	await(t, entered, "first read")
+	return peer, result
+}
+
+func parentResult(t *testing.T, result <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(testTimeout):
+		t.Fatal("NewConnection did not return")
+		return nil
+	}
+}
+
+func expectPeerEOF(t *testing.T, peer net.Conn) {
+	t.Helper()
+	peer.SetReadDeadline(time.Now().Add(testTimeout))
+	if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("peer read = (%d, %v), want (0, EOF)", n, err)
+	}
+}
+
+func TestMultiServiceCancelFirstRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, err := NewMultiService[string](ServiceOptions{})
+	check(t, err)
+	peer, result := silentParent(t, s, ctx)
+	cancel()
+	if err := parentResult(t, result); err == nil {
+		t.Fatal("silent connection was accepted")
+	}
+	expectPeerEOF(t, peer)
+}
+
+// Build a complete request including a valid destination, so even a single
+// read can supply enough cached bytes to dispatch to the handler.
+func cachedRequest(t *testing.T, s *MultiService[string]) []byte {
+	t.Helper()
+	hash := sha256.Sum256([]byte("one"))
+	request := append(hash[:], 0, 1, 0)
+	frame := func(command byte, id uint32, data []byte) {
+		var header [frameOverhead]byte
+		putFrameHeader(header[:], command, id, len(data))
+		request = append(request, header[:]...)
+		request = append(request, data...)
+	}
+	frame(commandSettings, 0, settings{settingVersion: "1", settingPaddingMD5: s.padding.Load().md5Sum}.Bytes())
+	frame(commandSYN, 1, nil)
+	var address bytes.Buffer
+	check(t, M.SocksaddrSerializer.WriteAddrPort(&address, echoDestination))
+	frame(commandPSH, 1, address.Bytes())
+	return request
+}
+
+// Delay asynchronous cancellation so it cannot mask missing synchronous
+// checks at authentication or at session attachment.
+type delayedCancelContext struct {
+	context.Context
+	release <-chan struct{}
+}
+
+func (delayedCancelContext) Value(any) any { return nil }
+
+func (c delayedCancelContext) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(c.Context, func() {
+		<-c.release
+		f()
+	})
+}
+
+func TestMultiServiceCancelCachedRequest(t *testing.T) {
+	for cancelAt, name := range []string{"preCanceled", "authenticate", "attach"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			var dispatched atomic.Bool
+			handler := testHandler(func(conn net.Conn) {
+				dispatched.Store(true)
+				conn.Close()
+			})
+			s, err := NewMultiService[string](ServiceOptions{Handler: handler, FallbackHandler: handler})
+			check(t, err)
+			check(t, s.UpdateUsers([]string{"alice"}, []string{"one"}))
+			request := cachedRequest(t, s)
+			server, peer := net.Pipe()
+			defer peer.Close()
+			// Deliver the entire request before NewConnection. Closing the
+			// transport cannot prevent a read from this already-filled cache.
+			cache := std_bufio.NewReader(io.LimitReader(server, int64(len(request))))
+			go peer.Write(request)
+			_, err = cache.Peek(len(request))
+			check(t, err)
+			reads := 0
+			conn := &readHookConn{server, func(p []byte) (int, error) {
+				reads++
+				if reads == cancelAt {
+					cancel()
+				}
+				if cancelAt == 2 && reads == 1 {
+					// Leave only the last padding byte for the next Read.
+					p = p[:passwordLen+2]
+				}
+				return cache.Read(p)
+			}}
+			if cancelAt == 0 {
+				cancel()
+			}
+			err = s.NewConnection(delayedCancelContext{ctx, release}, conn, M.Socksaddr{}, nil)
+			if cancelAt < 2 && !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected synchronous cancellation, got %v", err)
+			}
+			if reads != cancelAt || dispatched.Load() {
+				t.Fatalf("reads = %d, want %d, dispatched = %v", reads, cancelAt, dispatched.Load())
+			}
+			expectPeerEOF(t, peer)
+		})
+	}
+}
+
+func TestMultiServiceFallbackHandoff(t *testing.T) {
+	for _, size := range []int{1, passwordLen} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var handedOff net.Conn
+			s, err := NewMultiService[string](ServiceOptions{FallbackHandler: testHandler(func(conn net.Conn) {
+				handedOff = conn
+				cancel()
+			})})
+			check(t, err)
+			peer, result := silentParent(t, s, ctx)
+			data := bytes.Repeat([]byte{1}, size)
+			_, err = peer.Write(data)
+			check(t, err)
+			check(t, parentResult(t, result))
+			if handedOff == nil {
+				t.Fatal("fallback did not receive the connection")
+			}
+			defer handedOff.Close()
+			check(t, handedOff.SetDeadline(time.Now().Add(testTimeout)))
+			got := make([]byte, size)
+			_, err = io.ReadFull(handedOff, got)
+			check(t, err)
+			if !bytes.Equal(data, got) {
+				t.Fatal("fallback lost the cached prologue")
+			}
+			go peer.Write([]byte("x"))
+			_, err = io.ReadFull(handedOff, got[:1])
+			check(t, err)
+		})
+	}
+}
+
+func TestMultiServiceRevokeUsers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := startServer(t, ctx, nil)
+	check(t, s.UpdateUsers([]string{"alice", "alice", "bob"}, []string{"one", "alias", "two"}))
+	active := s.open(t, "one")
+	idle := s.idle(t, "alias")
+	kept := s.open(t, "two")
+	late, denied := silentParent(t, s.MultiService, ctx)
+	alias, aliasDenied := silentParent(t, s.MultiService, ctx)
+	other, accepted := silentParent(t, s.MultiService, ctx)
+	before := s.users.Load()
+	if n := s.RevokeUsers(); n != 0 {
+		t.Fatalf("empty revocation selected %d parents", n)
+	}
+	if n := s.RevokeUsers("alice", "alice", "missing"); n != 2 {
+		t.Fatalf("revoked %d parents, want 2", n)
+	}
+	if len(before) != 3 || len(s.users.Load()) != 1 {
+		t.Fatal("revocation did not publish a separate, reduced credential table")
+	}
+	await(t, active.session.done, "revoked active parent")
+	await(t, idle.done, "revoked idle parent")
+	if n := s.RevokeUsers("alice"); n != 0 {
+		t.Fatalf("repeat revocation selected %d parents", n)
+	}
+	reject := func(late net.Conn, denied <-chan error, password string) {
+		t.Helper()
+		hash := sha256.Sum256([]byte(password))
+		check(t, late.SetWriteDeadline(time.Now().Add(testTimeout)))
+		_, err := late.Write(append(hash[:], 0, 0))
+		check(t, err)
+		if err := parentResult(t, denied); !errors.Is(err, ErrAuthentication) {
+			t.Fatalf("late credential was not rejected: %v", err)
+		}
+		expectPeerEOF(t, late)
+	}
+	reject(late, denied, "one")
+	reject(alias, aliasDenied, "alias")
+	client, err := NewClient(ClientOptions{
+		Password: "two",
+		DialOut:  func(context.Context) (net.Conn, error) { return other, nil },
+	})
+	check(t, err)
+	defer client.Close()
+	conn, err := client.DialContext(ctx, echoDestination)
+	check(t, err)
+	check(t, conn.SetDeadline(time.Now().Add(testTimeout)))
+	check(t, roundTrip(conn, []byte("late retained user")))
+	check(t, roundTrip(kept, []byte("existing retained user")))
+	check(t, client.Close())
+	check(t, parentResult(t, accepted))
+}
+
 // A successful final read can race with Close, e.g. if all the remaining
 // handshake bytes were already decrypted. Any further read is a readLoop bug.
 type paddingConn struct {
@@ -392,6 +631,7 @@ func TestMultiServiceRevokeDuringPadding(t *testing.T) {
 		{"body", 3, false},
 		{"ABAAfterSuccessfulRead", 3, true},
 		{"kick", 3, true},
+		{"revoke", 3, true},
 		{"cancel", 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -429,6 +669,13 @@ func TestMultiServiceRevokeDuringPadding(t *testing.T) {
 				case "kick":
 					if n := s.CloseUserSessions("alice"); n != 1 {
 						t.Errorf("closed %d parents, want 1", n)
+					}
+				case "revoke":
+					if n := s.RevokeUsers("alice"); n != 1 {
+						t.Errorf("revoked %d parents, want 1", n)
+					}
+					if err := s.UpdateUsers([]string{"alice"}, []string{"one"}); err != nil {
+						t.Error(err)
 					}
 				default:
 					if err := s.UpdateUsers(nil, nil); err != nil {
@@ -599,21 +846,26 @@ func TestMultiServiceConcurrentRevocation(t *testing.T) {
 		}()
 	}
 	ready.Wait()
-	for action := range 2 {
+	for action := range 3 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
 			for range 32 {
-				if action == 0 {
+				switch action {
+				case 0:
 					if err := s.UpdateUsers([]string{"bob"}, []string{"two"}); err != nil {
 						t.Error(err)
 					}
+				case 1:
+					s.CloseUserSessions("alice")
+				case 2:
+					s.RevokeUsers("alice")
+				}
+				if action != 1 {
 					if err := s.UpdateUsers([]string{"alice", "bob"}, []string{"one", "two"}); err != nil {
 						t.Error(err)
 					}
-				} else {
-					s.CloseUserSessions("alice")
 				}
 				time.Sleep(time.Millisecond)
 			}
